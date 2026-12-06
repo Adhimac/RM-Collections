@@ -215,7 +215,13 @@ export default function OrderConfirmation() {
                 </li>
               ))}
             </ul>
-            <div className="order-confirmation-total"><span>Order total</span><strong>{formatPrice(order.payableAmount)}</strong></div>
+            <div className="order-confirmation-totals" aria-label="Order totals">
+              <div><span>Merchandise subtotal</span><strong>{formatPrice(order.subtotal)}</strong></div>
+              {order.coupon?.code && <div className="order-confirmation-coupon-discount"><span>Coupon discount <small>{order.coupon.code}</small></span><strong>−{formatPrice(order.discountAmount)}</strong></div>}
+              <div><span>Shipping charge</span><strong>{formatPrice(order.shippingCharge)}</strong></div>
+              <div><span>Tax</span><strong>{formatPrice(order.taxAmount)}</strong></div>
+              <div className="order-confirmation-total"><span>Final payable amount</span><strong>{formatPrice(order.payableAmount)}</strong></div>
+            </div>
           </section>
 
           <aside className="order-confirmation-card order-confirmation-delivery">

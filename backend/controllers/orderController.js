@@ -1,4 +1,5 @@
 import { OrderError, createPendingOrder, getAuthorizedOrder } from '../services/orderService.js';
+import { CouponError } from '../services/couponService.js';
 import {
   clearOrderAccessCookie,
   readOrderAccessCookie,
@@ -7,6 +8,10 @@ import {
 
 function respondError(response, error) {
   if (error instanceof OrderError)
+    return response
+      .status(error.statusCode)
+      .json({ success: false, error: { code: error.code, message: error.message } });
+  if (error instanceof CouponError)
     return response
       .status(error.statusCode)
       .json({ success: false, error: { code: error.code, message: error.message } });

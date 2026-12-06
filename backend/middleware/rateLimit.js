@@ -34,6 +34,12 @@ export const guestAuthorizationRateLimit = createRateLimit({
   code: 'GUEST_CHECKOUT_RATE_LIMITED',
 });
 
+export const couponValidationRateLimit = createRateLimit({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 40,
+  code: 'COUPON_VALIDATION_RATE_LIMITED',
+});
+
 export const orderCreationRateLimit = createRateLimit({
   windowMs: 15 * 60 * 1000,
   maxRequests: 12,

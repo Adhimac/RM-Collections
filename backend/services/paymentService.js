@@ -5,6 +5,12 @@ import Order from '../models/Order.js';
 import Payment from '../models/Payment.js';
 import PaymentWebhookEvent from '../models/PaymentWebhookEvent.js';
 import Product from '../models/Product.js';
+import {
+  expireCouponReservationsForOrder,
+  reconcileCouponUsageCountersForOrder,
+  redeemCouponUsage,
+  releaseCouponReservationsForOrder,
+} from './couponService.js';
 import { findAuthorizedOrderDocument, OrderError, serializeOrder } from './orderService.js';
 
 export class PaymentError extends Error {
@@ -251,11 +257,19 @@ export async function markCaptured({
         order.status === 'pending_payment' &&
         order.reservationExpiresAt > now;
       if (reservationValid) {
+        if (order.couponReservation)
+          await reconcileCouponUsageCountersForOrder(order._id, { session });
         await commitReservedStock(order, session);
+        if (order.couponReservation)
+          await redeemCouponUsage(order.couponReservation, { session, now });
         order.status = 'confirmed';
         order.paidAt = now;
       } else {
         if (order.status === 'pending_payment') await releaseReservedStock(order, session);
+        if (order.couponReservation) {
+          await reconcileCouponUsageCountersForOrder(order._id, { session });
+          await releaseCouponReservationsForOrder(order._id, { session, now, reason: 'late_capture' });
+        }
         order.status = 'refund_pending';
       }
       order.paymentStatus = 'paid';
@@ -641,7 +655,11 @@ export async function releaseExpiredOrderReservation(orderId) {
         reservationExpiresAt: { $lte: now },
       }).session(session);
       if (!order) return;
+      if (order.couponReservation)
+        await reconcileCouponUsageCountersForOrder(order._id, { session });
       await releaseReservedStock(order, session);
+      if (order.couponReservation)
+        await expireCouponReservationsForOrder(order._id, { session, now });
       order.status = 'payment_failed';
       order.paymentStatus = 'failed';
       await order.save({ session });

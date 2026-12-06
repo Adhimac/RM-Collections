@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
-import { LayoutDashboard, Menu, Package, ShoppingBag, Tags, UsersRound, LogOut, X } from 'lucide-react';
+import { LayoutDashboard, Menu, Package, ShoppingBag, Tags, UsersRound, LogOut, X, TicketPercent } from 'lucide-react';
 import useAdminAuth from '../hooks/useAdminAuth';
 import logo from '../assets/rose-mariya-logo.png';
 
@@ -9,6 +9,7 @@ const navItems = [
   { to: '/admin/orders', label: 'Orders', icon: ShoppingBag },
   { to: '/admin/customers', label: 'Customers', icon: UsersRound },
   { to: '/admin/products', label: 'Products', icon: Package },
+  { to: '/admin/coupons', label: 'Coupons', icon: TicketPercent },
   { to: '/admin/categories', label: 'Categories', icon: Tags },
 ];
 

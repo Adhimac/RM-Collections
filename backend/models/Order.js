@@ -30,6 +30,17 @@ const addressSnapshotSchema = new Schema(
   { _id: false }
 );
 
+const couponSnapshotSchema = new Schema({
+  code: { type: String, required: true, uppercase: true, trim: true },
+  discountType: { type: String, enum: ['percentage', 'fixed'], required: true },
+  discountValue: { type: Number, required: true, min: 0 },
+  applicableTo: { type: String, enum: ['entire_store', 'selected_products'], required: true },
+  applicableProducts: [{ type: Schema.Types.ObjectId, ref: 'Product' }],
+  minimumOrderValue: { type: Number, required: true, min: 0 },
+  maximumDiscountAmount: { type: Number, min: 0, default: undefined },
+  revision: { type: Number, required: true, min: 1 },
+}, { _id: false });
+
 const orderSchema = new Schema(
   {
     orderNumber: { type: String, required: true, unique: true, index: true },
@@ -58,6 +69,8 @@ const orderSchema = new Schema(
     },
     subtotal: { type: Number, required: true, min: 0 },
     discountAmount: { type: Number, required: true, min: 0, default: 0 },
+    couponSnapshot: { type: couponSnapshotSchema, default: undefined },
+    couponReservation: { type: Schema.Types.ObjectId, ref: 'CouponRedemption', default: undefined },
     shippingCharge: { type: Number, required: true, min: 0 },
     taxAmount: { type: Number, required: true, min: 0, default: 0 },
     payableAmount: { type: Number, required: true, min: 0 },

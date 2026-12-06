@@ -1,5 +1,14 @@
 import { API_BASE_URL } from './api';
 
+export class CheckoutApiError extends Error {
+  constructor(message, status = 0, code = 'CHECKOUT_ERROR') {
+    super(message);
+    this.name = 'CheckoutApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function postJson(path, body) {
   let response;
   try {
@@ -19,14 +28,20 @@ async function postJson(path, body) {
     throw new Error('Checkout returned an unreadable response. Please retry.');
   }
   if (!response.ok || payload?.success === false) {
-    throw new Error(payload?.error?.message || 'Checkout could not be completed.');
+    throw new CheckoutApiError(
+      payload?.error?.message || 'Checkout could not be completed.',
+      response.status,
+      payload?.error?.code
+    );
   }
   return payload;
 }
 
 export const authorizeGuestCheckout = (guest) => postJson('/checkout/authorize', guest);
-export const createGuestOrder = (checkoutAuthorization, items) =>
-  postJson('/orders', { checkoutAuthorization, items });
+export const validateGuestCoupon = (checkoutAuthorization, code, items) =>
+  postJson('/checkout/coupons/validate', { checkoutAuthorization, code, items });
+export const createGuestOrder = (checkoutAuthorization, items, couponCode) =>
+  postJson('/orders', { checkoutAuthorization, items, ...(couponCode ? { couponCode } : {}) });
 export async function getGuestOrderStatus(orderNumber, orderAccessToken) {
   let response;
   try {

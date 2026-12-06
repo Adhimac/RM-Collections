@@ -1,8 +1,8 @@
-import { useRef, useState } from 'react';
-import { LockKeyhole, ShieldCheck } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, LockKeyhole, ShieldCheck, Tag, X } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import useCart from '../hooks/useCart';
-import { authorizeGuestCheckout, createGuestOrder } from '../services/checkoutApi';
+import { authorizeGuestCheckout, createGuestOrder, validateGuestCoupon } from '../services/checkoutApi';
 import { createSingleFlightGate } from '../services/singleFlight';
 import './Checkout.css';
 
@@ -77,7 +77,8 @@ function toOrderItems(items) {
   });
 }
 
-function CheckoutOrderSummary({ items, total }) {
+function CheckoutOrderSummary({ items, total, appliedCoupon, couponInput, couponBusy, couponError, couponMessage, onCouponChange, onApplyCoupon, onRemoveCoupon, orderBusy }) {
+  const preview = appliedCoupon?.preview;
   return (
     <aside className="guest-checkout-summary" aria-labelledby="checkout-summary-heading">
       <h2 id="checkout-summary-heading">Order summary</h2>
@@ -100,13 +101,33 @@ function CheckoutOrderSummary({ items, total }) {
           </article>
         ))}
       </div>
+      <section className="guest-checkout-coupon" aria-label="Apply a coupon">
+        <div className="guest-checkout-coupon-heading"><Tag size={16} /><div><strong>Have a coupon?</strong><small>Enter a code to preview your savings.</small></div></div>
+        {appliedCoupon ? (
+          <div className="guest-checkout-coupon-applied" role="status">
+            <span><Check size={15} /><strong>{appliedCoupon.code}</strong><small>Applied</small></span>
+            <button type="button" onClick={onRemoveCoupon} disabled={couponBusy || orderBusy} aria-label="Remove coupon"><X size={15} /> Remove</button>
+          </div>
+        ) : (
+          <form className="guest-checkout-coupon-form" onSubmit={onApplyCoupon}>
+            <label className="sr-only" htmlFor="checkout-coupon-code">Coupon code</label>
+            <input id="checkout-coupon-code" autoComplete="off" maxLength={40} placeholder="Enter coupon code" value={couponInput} onChange={onCouponChange} disabled={couponBusy || orderBusy} />
+            <button type="submit" disabled={couponBusy || orderBusy || !couponInput.trim()}>{couponBusy ? 'Checking…' : 'Apply'}</button>
+          </form>
+        )}
+        {couponError && <p className="guest-checkout-coupon-error" role="alert">{couponError}</p>}
+        {couponMessage && !couponError && <p className="guest-checkout-coupon-message" role="status">{couponMessage}</p>}
+      </section>
       <div className="guest-checkout-summary-total">
-        <span>Estimated total</span>
-        <strong>{formatPrice(total)}</strong>
+        <div className="guest-checkout-summary-lines">
+          <span>Merchandise subtotal</span><strong>{formatPrice(preview?.subtotal ?? total)}</strong>
+          {preview && <><span>Coupon discount <small>{appliedCoupon.code}</small></span><strong className="has-coupon-discount">−{formatPrice(preview.discountAmount)}</strong></>}
+          <span>Shipping charge</span><strong>{preview ? formatPrice(preview.shippingCharge) : 'Calculated at order creation'}</strong>
+          <span>Tax</span><strong>{preview ? formatPrice(preview.taxAmount) : 'Calculated at order creation'}</strong>
+        </div>
+        <div className="guest-checkout-summary-payable"><span>{preview ? 'Final payable amount' : 'Estimated merchandise total'}</span><strong>{preview ? formatPrice(preview.payableAmount) : formatPrice(total)}</strong></div>
       </div>
-      <p className="guest-checkout-shipping-note">
-        Final shipping and tax are calculated by the server before payment.
-      </p>
+      <p className="guest-checkout-shipping-note">{preview ? 'Coupon totals are calculated by the server and will be revalidated when you create your order.' : 'Final shipping, tax and payable amount are calculated by the server before payment.'}</p>
     </aside>
   );
 }
@@ -125,6 +146,8 @@ export default function Checkout() {
   const buyNowItem = isBuyNow ? readBuyNowItem(location.state) : null;
   const items = isBuyNow ? (buyNowItem ? [buyNowItem] : []) : cartItems;
   const estimatedTotal = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  const orderItems = toOrderItems(items);
+  const itemsFingerprint = JSON.stringify(orderItems);
   const [guest, setGuest] = useState(emptyGuestDetails);
   const [fieldErrors, setFieldErrors] = useState({});
   const [error, setError] = useState('');
@@ -132,15 +155,110 @@ export default function Checkout() {
   const [status, setStatus] = useState('');
   const [createdOrder, setCreatedOrder] = useState(null);
   const [hasPendingOrderAttempt, setHasPendingOrderAttempt] = useState(false);
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState(null);
+  const [couponBusy, setCouponBusy] = useState(false);
+  const [couponError, setCouponError] = useState('');
+  const [couponMessage, setCouponMessage] = useState('');
   const submissionGate = useRef(null);
   const pendingOrderAttempt = useRef(null);
+  const checkoutAuthorization = useRef('');
+  const couponGate = useRef(false);
+  const guestRevision = useRef(0);
+  const currentItemsFingerprint = useRef(itemsFingerprint);
+  currentItemsFingerprint.current = itemsFingerprint;
   if (submissionGate.current == null) submissionGate.current = createSingleFlightGate();
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      if (appliedCoupon && appliedCoupon.fingerprint !== itemsFingerprint) {
+        setAppliedCoupon(null);
+        setCouponError('');
+        setCouponMessage('Your cart changed. Apply the coupon again to refresh its validation.');
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [itemsFingerprint, appliedCoupon]);
 
   function updateGuestField(event) {
     const { name, value } = event.target;
     setGuest((current) => ({ ...current, [name]: value }));
     setFieldErrors((current) => ({ ...current, [name]: '' }));
     setError('');
+    guestRevision.current += 1;
+    if (checkoutAuthorization.current) {
+      checkoutAuthorization.current = '';
+      setAppliedCoupon(null);
+      setCouponMessage('Checkout details changed. Apply the coupon again to validate it for these details.');
+    }
+  }
+
+  function guestPayload() {
+    return {
+      fullName: guest.fullName.trim(),
+      mobileNumber: guest.mobileNumber.trim(),
+      ...(guest.email.trim() ? { email: guest.email.trim() } : {}),
+      deliveryAddress: {
+        address: guest.address.trim(), locality: guest.locality.trim(), city: guest.city.trim(),
+        district: guest.district.trim(), state: guest.state.trim(), pinCode: guest.pinCode.trim(),
+      },
+    };
+  }
+
+  async function authorizationForCurrentGuest() {
+    if (checkoutAuthorization.current) return checkoutAuthorization.current;
+    const auth = await authorizeGuestCheckout(guestPayload());
+    checkoutAuthorization.current = auth.checkoutAuthorization;
+    return auth.checkoutAuthorization;
+  }
+
+  function changeCouponInput(event) {
+    setCouponInput(event.target.value.toUpperCase());
+    if (appliedCoupon) setAppliedCoupon(null);
+    setCouponError('');
+    setCouponMessage('');
+  }
+
+  async function applyCoupon(event) {
+    event.preventDefault();
+    if (couponGate.current || hasPendingOrderAttempt) return;
+    couponGate.current = true;
+    setCouponBusy(true);
+    setAppliedCoupon(null);
+    setCouponError('');
+    setCouponMessage('');
+    try {
+      const code = couponInput.trim().toUpperCase();
+      if (!code) throw new Error('Enter a coupon code.');
+      if (!validateGuest()) throw new Error('Complete the required delivery details before applying a coupon.');
+      const fingerprint = itemsFingerprint;
+      const currentGuestRevision = guestRevision.current;
+      const authToken = await authorizationForCurrentGuest();
+      if (guestRevision.current !== currentGuestRevision) {
+        checkoutAuthorization.current = '';
+        throw new Error('Checkout details changed during validation. Apply the coupon again.');
+      }
+      const preview = await validateGuestCoupon(authToken, code, orderItems);
+      if (currentItemsFingerprint.current !== fingerprint || checkoutAuthorization.current !== authToken || guestRevision.current !== currentGuestRevision)
+        throw new Error('Your checkout details or cart changed during validation. Apply the coupon again.');
+      setAppliedCoupon({ code: preview.couponCode || code, preview, fingerprint });
+      setCouponInput(preview.couponCode || code);
+      setCouponMessage(preview.message || 'Coupon applied.');
+    } catch (requestError) {
+      setCouponError(requestError.message || 'Coupon validation could not be completed.');
+      if (requestError.code === 'CHECKOUT_AUTHORIZATION_EXPIRED' || requestError.code === 'CHECKOUT_AUTHORIZATION_INVALID')
+        checkoutAuthorization.current = '';
+    } finally {
+      couponGate.current = false;
+      setCouponBusy(false);
+    }
+  }
+
+  function removeCoupon() {
+    setAppliedCoupon(null);
+    setCouponInput('');
+    setCouponError('');
+    setCouponMessage('Coupon removed.');
   }
 
   function validateGuest() {
@@ -175,39 +293,38 @@ export default function Checkout() {
     event.preventDefault();
     if (!submissionGate.current.tryAcquire()) return;
     setError('');
+    const currentCoupon = appliedCoupon?.fingerprint === itemsFingerprint ? appliedCoupon : null;
+    if (!pendingOrderAttempt.current && couponInput.trim() && !currentCoupon) {
+      setCouponError('Apply the coupon again for the current cart, or clear the code before continuing.');
+      submissionGate.current.release();
+      return;
+    }
     if (!pendingOrderAttempt.current && !validateGuest()) {
       submissionGate.current.release();
       return;
     }
     setBusy(true);
     setStatus(pendingOrderAttempt.current ? 'Recovering your existing order...' : 'Securing your guest checkout...');
+    let attempt = pendingOrderAttempt.current;
     try {
-      if (!pendingOrderAttempt.current) {
-        const guestDetails = {
-          fullName: guest.fullName.trim(),
-          mobileNumber: guest.mobileNumber.trim(),
-          ...(guest.email.trim() ? { email: guest.email.trim() } : {}),
-          deliveryAddress: {
-            address: guest.address.trim(),
-            locality: guest.locality.trim(),
-            city: guest.city.trim(),
-            district: guest.district.trim(),
-            state: guest.state.trim(),
-            pinCode: guest.pinCode.trim(),
-          },
+      if (!attempt) {
+        const authToken = await authorizationForCurrentGuest();
+        if (currentItemsFingerprint.current !== itemsFingerprint)
+          throw new Error('Your cart changed. Review the order summary and validate the coupon again.');
+        attempt = {
+          checkoutAuthorization: authToken,
+          items: orderItems,
+          ...(currentCoupon ? { couponCode: currentCoupon.code } : {}),
         };
-        const auth = await authorizeGuestCheckout(guestDetails);
-        pendingOrderAttempt.current = {
-          checkoutAuthorization: auth.checkoutAuthorization,
-          items: toOrderItems(items),
-        };
+        pendingOrderAttempt.current = attempt;
         setHasPendingOrderAttempt(true);
       }
       setStatus('Validating stock and creating your order...');
-      const attempt = pendingOrderAttempt.current;
-      const result = await createGuestOrder(attempt.checkoutAuthorization, attempt.items);
+      const result = await createGuestOrder(attempt.checkoutAuthorization, attempt.items, attempt.couponCode);
       pendingOrderAttempt.current = null;
       setHasPendingOrderAttempt(false);
+      checkoutAuthorization.current = '';
+      setAppliedCoupon(null);
       setCreatedOrder(result.order);
       try {
         window.sessionStorage.setItem(
@@ -227,6 +344,21 @@ export default function Checkout() {
         setBusy(false);
       }
     } catch (checkoutError) {
+      const couponRejected = attempt?.couponCode && checkoutError.status >= 400 && (
+        checkoutError.code?.startsWith('COUPON_') ||
+        ['INVALID_COUPON_CODE', 'VERIFIED_CUSTOMER_REQUIRED', 'INVALID_ORDER_TOTAL'].includes(checkoutError.code)
+      );
+      if (couponRejected) {
+        pendingOrderAttempt.current = null;
+        setHasPendingOrderAttempt(false);
+        setAppliedCoupon(null);
+        setCouponError(checkoutError.message);
+        setCouponMessage('The coupon was revalidated when placing the order. Remove it or apply it again before retrying.');
+        setError('');
+        setStatus('The order was not created. Update the coupon selection and retry.');
+        setBusy(false);
+        return;
+      }
       setError(checkoutError.message);
       setStatus(
         pendingOrderAttempt.current
@@ -238,6 +370,8 @@ export default function Checkout() {
       submissionGate.current.release();
     }
   }
+
+  const currentAppliedCoupon = appliedCoupon?.fingerprint === itemsFingerprint ? appliedCoupon : null;
 
   if (items.length === 0 && !createdOrder) {
     const message = isBuyNow
@@ -297,7 +431,7 @@ export default function Checkout() {
                   <p>Enter the contact and delivery details for this order. Mobile and email are not verified.</p>
                 </div>
               </div>
-              <div className="guest-checkout-fields">
+              <fieldset className="guest-checkout-fields" disabled={busy || hasPendingOrderAttempt}>
                 <label className="guest-checkout-field guest-checkout-field-full">
                   <span>Full name <b aria-hidden="true">*</b></span>
                   <input autoComplete="name" name="fullName" value={guest.fullName} onChange={updateGuestField} aria-invalid={Boolean(fieldErrors.fullName)} />
@@ -331,10 +465,10 @@ export default function Checkout() {
                     {fieldErrors[name] && <small role="alert">{fieldErrors[name]}</small>}
                   </label>
                 ))}
-              </div>
+              </fieldset>
               {status && <p className="guest-checkout-status" role="status">{status}</p>}
               {error && <p className="guest-checkout-error" role="alert">{error}</p>}
-              <button className="guest-checkout-primary" type="submit" disabled={busy}>
+              <button className="guest-checkout-primary" type="submit" disabled={busy || couponBusy}>
                 {busy ? 'Preparing your order…' : hasPendingOrderAttempt ? 'Recover existing order' : 'Continue to order confirmation'}
               </button>
               <p className="guest-checkout-privacy-note">Your checkout authorization is held in page memory only and is not saved in browser storage.</p>
@@ -348,7 +482,19 @@ export default function Checkout() {
             </section>
           </div>
           <div className="guest-checkout-summary-column">
-            <CheckoutOrderSummary items={items} total={estimatedTotal} />
+            <CheckoutOrderSummary
+              items={items}
+              total={estimatedTotal}
+              appliedCoupon={currentAppliedCoupon}
+              couponInput={couponInput}
+              couponBusy={couponBusy}
+              couponError={couponError}
+              couponMessage={couponMessage}
+              onCouponChange={changeCouponInput}
+              onApplyCoupon={applyCoupon}
+              onRemoveCoupon={removeCoupon}
+              orderBusy={busy || hasPendingOrderAttempt}
+            />
             <Link className="guest-checkout-back-link" to={isBuyNow ? `/product/${items[0]?.id || ''}` : '/cart'}>
               {isBuyNow ? 'Back to product' : 'Back to shopping bag'}
             </Link>

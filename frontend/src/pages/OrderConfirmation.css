@@ -207,15 +207,45 @@
   font-size: 10px;
 }
 
-.order-confirmation-total {
+.order-confirmation-totals {
+  display: grid;
+  gap: 10px;
+  margin-top: 18px;
+  padding-top: 15px;
+  border-top: 1px solid #d9d9d9;
+}
+
+.order-confirmation-totals > div {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  margin-top: 18px;
-  padding-top: 16px;
-  border-top: 1px solid #d9d9d9;
   color: #292929;
+  font-size: 11px;
+}
+
+.order-confirmation-totals > div > span {
+  color: #62646a;
+}
+
+.order-confirmation-totals > div > strong {
+  text-align: right;
+}
+
+.order-confirmation-coupon-discount > strong {
+  color: #27804c;
+}
+
+.order-confirmation-coupon-discount small {
+  color: #888;
+  font-size: 9px;
+}
+
+.order-confirmation-totals .order-confirmation-total {
+  margin-top: 3px;
+  padding-top: 11px;
+  border-top: 1px solid #ededed;
   font-size: 14px;
+  font-weight: 700;
 }
 
 .order-confirmation-total strong {

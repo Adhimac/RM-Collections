@@ -2,9 +2,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import mongoose from 'mongoose';
 import Category from '../models/Category.js';
 import CheckoutSession from '../models/CheckoutSession.js';
+import Coupon from '../models/Coupon.js';
 import Customer from '../models/Customer.js';
 import Order from '../models/Order.js';
 import Product from '../models/Product.js';
+import { attachCouponReservationToOrder, calculateCouponDiscount, CouponError, reserveCouponUsage } from './couponService.js';
 
 const ORDER_RESERVATION_MS = 15 * 60 * 1000;
 const INDIA_STATES = new Set([
@@ -130,6 +132,11 @@ function hashOrderRequest(items) {
   return createHash('sha256').update(JSON.stringify(canonicalItems)).digest('hex');
 }
 
+function hashCheckoutRequest(items, couponCode) {
+  const itemsFingerprint = hashOrderRequest(items);
+  return couponCode ? createHash('sha256').update(`${itemsFingerprint}\n${couponCode}`).digest('hex') : itemsFingerprint;
+}
+
 function requestItemsFromOrder(order) {
   return order.items.map((item) => ({
     productId: item.product.toString(),
@@ -138,6 +145,10 @@ function requestItemsFromOrder(order) {
     size: item.selectedSize?.trim().toLowerCase() ?? '',
     colour: item.selectedColour?.trim().toLowerCase() ?? '',
   }));
+}
+
+function couponCodeFromOrder(order) {
+  return order.couponSnapshot?.code ?? '';
 }
 
 export function parseMoneyEnvironment(name, { required = false, fallback = 0 } = {}) {
@@ -322,7 +333,7 @@ async function reserveProductStock(item, session) {
   }
 }
 
-async function buildOrderItem(item, session) {
+async function buildOrderItem(item, session, { checkStock = false } = {}) {
   const product = await Product.findOne({ _id: item.productId, status: 'active' }).session(session);
   if (!product)
     throw new OrderError('A selected product is unavailable.', 'PRODUCT_UNAVAILABLE', 409);
@@ -355,6 +366,8 @@ async function buildOrderItem(item, session) {
     selectedColour = variant.colour ?? '';
     variantSku = variant.sku;
     sku = variant.sku;
+    if (checkStock && variant.stock - (variant.reservedStock ?? 0) < item.quantity)
+      throw new OrderError('A selected variant is unavailable or has insufficient stock.', 'INSUFFICIENT_STOCK', 409);
   } else {
     if (item.variantSku)
       throw new OrderError('This product does not have variants.', 'INVALID_VARIANT');
@@ -372,6 +385,8 @@ async function buildOrderItem(item, session) {
         ))
     )
       throw new OrderError('Selected colour is not available for this product.', 'INVALID_VARIANT');
+    if (checkStock && product.stock - (product.reservedStock ?? 0) < item.quantity)
+      throw new OrderError('Product is unavailable or has insufficient stock.', 'INSUFFICIENT_STOCK', 409);
   }
   if (!Number.isFinite(product.price) || product.price < 0)
     throw new OrderError('A product price is invalid.', 'INVALID_PRODUCT_PRICE', 409);
@@ -395,6 +410,13 @@ async function buildOrderItem(item, session) {
   };
 }
 
+export async function buildCheckoutPreviewItems(items, session) {
+  const cleanItems = validateItems(items);
+  const result = [];
+  for (const item of cleanItems) result.push(await buildOrderItem(item, session, { checkStock: true }));
+  return result;
+}
+
 export function getPaymentOutcome(order, now = new Date()) {
   if (order.status === 'refund_pending') return 'refund_pending';
   if (order.paymentStatus === 'paid') {
@@ -412,6 +434,7 @@ export function getPaymentOutcome(order, now = new Date()) {
 
 function serializeOrder(order) {
   const customerSnapshot = order.customerSnapshot ?? {};
+  const couponSnapshot = order.couponSnapshot?.toObject?.() ?? order.couponSnapshot;
   const now = new Date();
   const paymentOutcome = getPaymentOutcome(order, now);
   return {
@@ -436,6 +459,19 @@ function serializeOrder(order) {
     })),
     subtotal: order.subtotal,
     discountAmount: order.discountAmount,
+    ...(couponSnapshot ? {
+      coupon: {
+        code: couponSnapshot.code,
+        discountType: couponSnapshot.discountType,
+        discountValue: couponSnapshot.discountValue,
+        applicableTo: couponSnapshot.applicableTo,
+        applicableProducts: (couponSnapshot.applicableProducts ?? []).map(String),
+        minimumOrderValue: couponSnapshot.minimumOrderValue,
+        ...(couponSnapshot.maximumDiscountAmount == null ? {} : { maximumDiscountAmount: couponSnapshot.maximumDiscountAmount }),
+        revision: couponSnapshot.revision,
+        reservationId: order.couponReservation?.toString(),
+      },
+    } : {}),
     shippingCharge: order.shippingCharge,
     taxAmount: order.taxAmount,
     payableAmount: order.payableAmount,
@@ -459,10 +495,16 @@ export async function createPendingOrder(input) {
     !input ||
     typeof input !== 'object' ||
     Array.isArray(input) ||
-    Object.keys(input).some((key) => !['checkoutAuthorization', 'items'].includes(key))
+    Object.keys(input).some((key) => !['checkoutAuthorization', 'items', 'couponCode'].includes(key))
   )
-    throw new OrderError('Only checkoutAuthorization and items are accepted.', 'INVALID_REQUEST');
+    throw new OrderError('Only checkoutAuthorization, items, and optional couponCode are accepted.', 'INVALID_REQUEST');
   const { checkoutAuthorization, items } = input;
+  let couponCode = '';
+  if (input.couponCode !== undefined && input.couponCode !== null && input.couponCode !== '') {
+    if (typeof input.couponCode !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(input.couponCode.trim()))
+      throw new CouponError('Enter a valid coupon code.', 'INVALID_COUPON_CODE');
+    couponCode = input.couponCode.trim().toUpperCase();
+  }
   if (
     typeof checkoutAuthorization !== 'string' ||
     !/^[A-Za-z0-9_-]{43}$/.test(checkoutAuthorization)
@@ -473,7 +515,7 @@ export async function createPendingOrder(input) {
       401
     );
   const cleanItems = validateItems(items);
-  const requestFingerprint = hashOrderRequest(cleanItems);
+  const requestFingerprint = hashCheckoutRequest(cleanItems, couponCode);
   const session = await mongoose.startSession();
   let created;
   let replayed = false;
@@ -500,11 +542,11 @@ export async function createPendingOrder(input) {
             'CHECKOUT_AUTHORIZATION_USED',
             409
           );
-        const persistedFingerprint =
-          checkoutSession.orderRequestFingerprint ?? hashOrderRequest(requestItemsFromOrder(existingOrder));
+        const persistedFingerprint = checkoutSession.orderRequestFingerprint ??
+          hashCheckoutRequest(requestItemsFromOrder(existingOrder), couponCodeFromOrder(existingOrder));
         if (persistedFingerprint !== requestFingerprint)
           throw new OrderError(
-            'This checkout authorization was already used for different items.',
+            'This checkout authorization was already used for a different request.',
             'IDEMPOTENCY_KEY_REUSED',
             409
           );
@@ -580,15 +622,46 @@ export async function createPendingOrder(input) {
       if (!Number.isSafeInteger(subtotalPaise))
         throw new OrderError('Order total is outside the supported range.', 'INVALID_ORDER_TOTAL');
       const totals = getTotals(subtotalPaise);
-      if (totals.payableAmount <= 0)
+      let payablePaise = Math.round(totals.payableAmount * 100);
+      let discountAmount = 0;
+      let coupon = null;
+      let discountTerms = null;
+      if (couponCode) {
+        coupon = await Coupon.findOne({ code: couponCode }).session(session);
+        if (!coupon) throw new CouponError('This coupon code was not found.', 'COUPON_NOT_FOUND', 404);
+        const verifiedCustomerId = customer?._id ?? null;
+        const discount = calculateCouponDiscount(coupon, orderItems.map((item) => ({
+          productId: item.product,
+          unitPrice: item.unitPrice,
+          quantity: item.quantity,
+        })), { now, verifiedCustomerId });
+        const eligibleProducts = new Set((coupon.applicableProducts ?? []).map(String));
+        if (coupon.applicableTo === 'selected_products' && !orderItems.some((item) => eligibleProducts.has(String(item.product))))
+          throw new CouponError('This coupon does not apply to the products in your cart.', 'COUPON_NOT_APPLICABLE', 409);
+        discountAmount = discount.discountAmount;
+        payablePaise -= Math.round(discountAmount * 100);
+        discountTerms = {
+          code: coupon.code,
+          discountType: coupon.discountType,
+          discountValue: coupon.discountValue,
+          applicableTo: coupon.applicableTo,
+          applicableProducts: coupon.applicableProducts ?? [],
+          minimumOrderValue: coupon.minimumOrderValue,
+          ...(coupon.maximumDiscountAmount == null ? {} : { maximumDiscountAmount: coupon.maximumDiscountAmount }),
+          revision: coupon.revision,
+        };
+      }
+      if (payablePaise <= 0)
         throw new OrderError(
           'Order payable amount must be greater than zero.',
           'INVALID_ORDER_TOTAL'
         );
       const reservationExpiresAt = new Date(now.getTime() + ORDER_RESERVATION_MS);
+      const orderId = new mongoose.Types.ObjectId();
       const [order] = await Order.create(
         [
           {
+            _id: orderId,
             orderNumber: orderNumber(),
             ...(customer ? { customer: customer._id } : {}),
             checkoutSession: checkoutSession._id,
@@ -607,6 +680,9 @@ export async function createPendingOrder(input) {
             },
             items: orderItems,
             ...totals,
+            discountAmount,
+            payableAmount: payablePaise / 100,
+            ...(discountTerms ? { couponSnapshot: discountTerms } : {}),
             currency: 'INR',
             paymentStatus: 'pending',
             status: 'pending_payment',
@@ -615,6 +691,21 @@ export async function createPendingOrder(input) {
         ],
         { session }
       );
+      if (coupon) {
+        const { redemption } = await reserveCouponUsage(coupon._id, {
+          session,
+          checkoutSessionId: checkoutSession._id,
+          checkoutKey: String(checkoutSession._id),
+          orderId: order._id,
+          reservationExpiresAt,
+          discountAmount,
+          verifiedCustomerId: customer?._id ?? null,
+          now,
+        });
+        const attached = await attachCouponReservationToOrder(redemption._id, order._id, { session });
+        order.couponReservation = attached._id;
+        await order.save({ session });
+      }
       checkoutSession.consumedAt = now;
       checkoutSession.order = order._id;
       checkoutSession.orderRequestFingerprint = requestFingerprint;

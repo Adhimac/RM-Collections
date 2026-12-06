@@ -131,6 +131,26 @@ export const adminApi = {
       body: { status },
       onUnauthorized,
     }),
+  coupons(token, params, onUnauthorized) {
+    const query = new URLSearchParams(params).toString();
+    return request(`/admin/coupons${query ? `?${query}` : ''}`, { token, onUnauthorized });
+  },
+  coupon: (token, id, onUnauthorized) =>
+    request(`/admin/coupons/${encodeURIComponent(id)}`, { token, onUnauthorized }),
+  saveCoupon: (token, coupon, id, onUnauthorized) =>
+    request(`/admin/coupons${id ? `/${encodeURIComponent(id)}` : ''}`, {
+      method: id ? 'PATCH' : 'POST',
+      token,
+      body: coupon,
+      onUnauthorized,
+    }),
+  couponStatus: (token, id, isActive, onUnauthorized) =>
+    request(`/admin/coupons/${encodeURIComponent(id)}/status`, {
+      method: 'PATCH',
+      token,
+      body: { isActive },
+      onUnauthorized,
+    }),
   deleteProduct: (token, id, onUnauthorized) =>
     request(`/admin/products/${encodeURIComponent(id)}`, {
       method: 'DELETE',
